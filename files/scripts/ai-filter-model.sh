@@ -22,6 +22,9 @@ Usage: ai-filter-model.sh [OPTION]
                      only - delivery stays with the active provider.
                      Combine with --model ID; see ai-filter-compare.sh
   --second off       stop the second opinion
+  --token            replace the API token of the active provider (asks for
+                     it, tests it first, writes nothing if the test fails)
+  --second-token     the same for the second opinion
   --cost EUR         cost per API call, feeds the monthly budget guard
   --reasoning LEVEL  low | medium | high - trades answer time for thinking
   --timeout SEC      how long the API may take - also adjusts rspamd's
@@ -85,6 +88,8 @@ while [[ $# -gt 0 ]]; do
         --model)   MODEL_ARG="${2:-}"; [[ $ACTION == status ]] && ACTION=setmodel; shift 2 ;;
         --use)     ACTION=useprovider; ARG="${2:-}"; shift 2 ;;
         --second)  ACTION=second; ARG="${2:-}"; shift 2 ;;
+        --token)   ACTION=settoken; shift ;;
+        --second-token) ACTION=secondtoken; shift ;;
         --cost)    ACTION=setcost; ARG="${2:-}"; shift 2 ;;
         --reasoning) ACTION=setreasoning; ARG="${2:-}"; shift 2 ;;
         --timeout) ACTION=settimeout; ARG="${2:-}"; shift 2 ;;
@@ -229,6 +234,33 @@ privacy_notice() {
         exit 1
     fi
     echo
+}
+
+# Neuen Token verdeckt abfragen. Prompt auf stderr, damit $(...) nur den
+# Token einfaengt. Zeichen, die in provider.conf oder als PHP-String
+# Aerger machen (Leerzeichen, Anfuehrungszeichen), werden abgewiesen -
+# echte Token bestehen aus Buchstaben, Ziffern und . _ - ~ + / =.
+read_new_token() {
+    local t=""
+    echo "Neuer API-Token fuer $1 (Eingabe wird nicht angezeigt):" >&2
+    read -r -s -p "> " t
+    echo >&2
+    if [[ -z "$t" ]]; then
+        echo -e "${RED}Kein Token - abgebrochen${NC}" >&2
+        return 1
+    fi
+    if [[ ! $t =~ ^[A-Za-z0-9._~+/=-]+$ ]]; then
+        echo -e "${RED}Der Token enthaelt Zeichen, die in keinem API-Token vorkommen${NC} (Leerzeichen? Anfuehrungszeichen?) - abgebrochen" >&2
+        return 1
+    fi
+    printf '%s' "$t"
+}
+
+save_profile_token() {
+    mkdir -p "$PROFILE_DIR"
+    ( umask 077; printf '%s\n' "$2" > "$PROFILE_DIR/$1.token" )
+    chmod 600 "$PROFILE_DIR/$1.token"
+    chown root:root "$PROFILE_DIR/$1.token" 2>/dev/null || true
 }
 
 # Token fuer einen Anbieter: den gemerkten, sonst fragen.
@@ -645,6 +677,72 @@ CRON
     echo    "Der Checker legt ab sofort jede frisch bewertete Mail in die Warteschlange,"
     echo    "minuetlich holt sie ein Cron-Lauf ab. Erste Ergebnisse in ein, zwei Minuten:"
     echo    "  ai-filter-compare.sh"
+    ;;
+
+settoken)
+    # Fuer einen abgelaufenen oder widerrufenen Token (HTTP 401 im
+    # errors.log, "api-error-http-401" in ai-filter-test.sh). Vorher ging
+    # das nur mit sed: --use fragt nur beim Anbieterwechsel nach einem
+    # Token und nimmt selbst dann den gemerkten - genau den kaputten.
+    echo
+    echo "Anbieter: $ACTIVE   Modell: $MODEL"
+    echo -e "Bisher:   $(mask_token "$TOKEN")"
+    echo
+    NEW_TOKEN=$(read_new_token "$ACTIVE") || exit 1
+    echo
+    if ! run_test "$ENDPOINT" "$NEW_TOKEN" "$MODEL"; then
+        echo
+        echo -e "${YELLOW}Nichts geaendert${NC} - der bisherige Token bleibt eingetragen"
+        exit 1
+    fi
+
+    if [[ -f "$CONF" ]]; then
+        # Profil aktiv: dort steht der Token, der gilt.
+        write_profile "$ENDPOINT" "$MODEL" "$NEW_TOKEN" "$COST"
+        echo -e "${GREEN}[OK]${NC}   Token in $CONF ersetzt"
+    else
+        # Auslieferungszustand: der Token steht als Konstante im Checker.
+        # Dort liest ihn auch install.sh --upgrade wieder aus.
+        ESCAPED=$(printf '%s' "$NEW_TOKEN" | sed -e 's/[\&|]/\\&/g')
+        cp -p "$CHECKER" "$CHECKER.backup.$(date +%s)"
+        sed -i "s|define('AI_API_TOKEN_DEFAULT', *'[^']*')|define('AI_API_TOKEN_DEFAULT', '$ESCAPED')|" "$CHECKER"
+        if ! grep -qF "define('AI_API_TOKEN_DEFAULT', '$NEW_TOKEN')" "$CHECKER"; then
+            echo -e "${RED}[FAIL]${NC} Konnte den Token in $CHECKER nicht eintragen"
+            exit 1
+        fi
+        echo -e "${GREEN}[OK]${NC}   Token in $CHECKER ersetzt (Sicherung daneben)"
+    fi
+    save_profile_token "$ACTIVE" "$NEW_TOKEN"
+    # Kein Neustart noetig: der Checker liest beides bei jeder Mail neu.
+    echo -e "${DIM}Gilt ab der naechsten Mail. Pruefen: ai-filter-test.sh${NC}"
+    ;;
+
+secondtoken)
+    if [[ ! -f "$SECOND_CONF" ]]; then
+        echo -e "${YELLOW}Keine Zweitmeinung eingeschaltet${NC} - nichts zu ersetzen"
+        exit 1
+    fi
+    S_ENDPOINT=$(sed -n 's/^[[:space:]]*endpoint[[:space:]]*=[[:space:]]*//p' "$SECOND_CONF" | head -1)
+    S_MODEL=$(sed -n 's/^[[:space:]]*model[[:space:]]*=[[:space:]]*//p' "$SECOND_CONF" | head -1)
+    S_REASONING=$(sed -n 's/^[[:space:]]*reasoning_effort[[:space:]]*=[[:space:]]*//p' "$SECOND_CONF" | head -1)
+    S_PROVIDER=$(provider_name "$S_ENDPOINT")
+    echo
+    echo "Zweitmeinung: $S_PROVIDER   Modell: $S_MODEL"
+    echo
+    NEW_TOKEN=$(read_new_token "$S_PROVIDER") || exit 1
+    echo
+    if ! REASONING="$S_REASONING" run_test "$S_ENDPOINT" "$NEW_TOKEN" "$S_MODEL"; then
+        echo
+        echo -e "${YELLOW}Nichts geaendert${NC} - der bisherige Token bleibt eingetragen"
+        exit 1
+    fi
+    TMP=$(mktemp "$SECOND_CONF.XXXXXX")
+    awk -v t="$NEW_TOKEN" '/^[[:space:]]*token[[:space:]]*=/ { print "token = " t; next } { print }' "$SECOND_CONF" > "$TMP"
+    chmod 600 "$TMP"
+    chown root:root "$TMP" 2>/dev/null || true
+    mv "$TMP" "$SECOND_CONF"
+    [[ "$S_PROVIDER" != "custom" ]] && save_profile_token "$S_PROVIDER" "$NEW_TOKEN"
+    echo -e "${GREEN}[OK]${NC}   Token der Zweitmeinung ersetzt - gilt ab dem naechsten Cron-Lauf"
     ;;
 
 setcost)

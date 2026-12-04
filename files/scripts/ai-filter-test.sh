@@ -85,7 +85,12 @@ fi
 # nicht - meist ein falscher oder abgelaufener API-Key.
 if echo "$RESULT" | grep -q "api-error"; then
     echo -e "   ${YELLOW}The checker works, but the AI provider did not answer.${NC}"
-    echo "   Check the API key in $MAILCOW_DIR/data/ai-checker/ai-mail-checker.php"
+    if echo "$RESULT" | grep -qE "api-error-http-(401|403)"; then
+        echo "   The provider rejected the API token (expired or revoked?)."
+        echo "   Replace it - tested before anything is written:  ai-filter-model.sh --token"
+    else
+        echo "   Test the provider directly:  ai-filter-model.sh --test"
+    fi
 fi
 
 echo ""

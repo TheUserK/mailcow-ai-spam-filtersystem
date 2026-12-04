@@ -295,6 +295,31 @@ else
     fi
 fi
 
+# 10. Antwortet die KI ueberhaupt? Ein Ausfall beim Anbieter legt den Filter
+#     nicht still, er faellt offen aus: jede Mail wird nur noch lokal
+#     beurteilt (analysis_source "local-fallback"). Am 04.12. lief das
+#     Stunden lang mit einem abgelaufenen IONOS-Token, und nichts fiel auf.
+if [[ -s "$STATS_LOG" ]]; then
+    RECENT=$(tail -n 30 "$STATS_LOG" | grep -oP '"analysis_source":"\K[a-z-]+')
+    AI_N=$(grep -cxE 'ai|ai-cache' <<< "$RECENT" || true)
+    FB_N=$(grep -cx 'local-fallback' <<< "$RECENT" || true)
+    if (( FB_N >= 3 && FB_N * 2 >= FB_N + AI_N )); then
+        echo -e "${RED}[FAIL]${NC} $FB_N of the last $((FB_N + AI_N)) AI analyses failed - mail is judged without AI"
+        LAST_CODE=$(grep '"API request failed"' data/logs/ai-checker/errors.log 2>/dev/null | tail -1 | grep -oP '"http_code":\K[0-9]+')
+        case "$LAST_CODE" in
+            401|403) echo -e "       Last API error: HTTP $LAST_CODE - the provider rejects the token."
+                     echo -e "       ${YELLOW}Fix:${NC} ai-filter-model.sh --token" ;;
+            429)     echo -e "       Last API error: HTTP 429 - rate limit or spending cap at the provider." ;;
+            0)       echo -e "       Last API error: no answer (timeout or unreachable). Check: ai-filter-model.sh --test" ;;
+            "")      echo -e "       Check: ai-filter-log.sh -e" ;;
+            *)       echo -e "       Last API error: HTTP $LAST_CODE. Check: ai-filter-log.sh -e" ;;
+        esac
+        ERRORS=$((ERRORS + 1))
+    elif (( AI_N + FB_N > 0 )); then
+        echo -e "${GREEN}[OK]${NC} AI answering ($AI_N of the last $((AI_N + FB_N)) AI analyses)"
+    fi
+fi
+
 echo ""
 if [[ $ERRORS -eq 0 ]]; then
     echo -e "${GREEN}All checks passed!${NC}"
