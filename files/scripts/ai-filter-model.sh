@@ -17,6 +17,11 @@ Usage: ai-filter-model.sh [OPTION]
   --models           list the models the active provider offers
   --model ID         switch to another model of the same provider
   --use PROVIDER     switch provider: ionos | hetzner
+                     (combine with --model ID to pick the model in one go)
+  --second PROVIDER  let a second model judge the same mails, for comparison
+                     only - delivery stays with the active provider.
+                     Combine with --model ID; see ai-filter-compare.sh
+  --second off       stop the second opinion
   --cost EUR         cost per API call, feeds the monthly budget guard
   --reasoning LEVEL  low | medium | high - trades answer time for thinking
   --timeout SEC      how long the API may take - also adjusts rspamd's
@@ -37,32 +42,49 @@ USAGE
 preset_endpoint() {
     case "$1" in
         ionos)   echo "https://openai.inference.de-txl.ionos.com/v1/chat/completions" ;;
-        hetzner) echo "https://inference.hetzner.com/api/v1/chat/completions" ;;
+        hetzner) echo "https://inference.hetzner.com/v1/chat/completions" ;;
         *) return 1 ;;
+    esac
+}
+# Weitere Adressen, unter denen ein Anbieter schon erreichbar war. Hetzner
+# hat waehrend des Experiments /api/v1 verwendet, seit dem bezahlten
+# Angebot (01.12.2026) /v1. Gewaehlt wird die erste, die antwortet.
+preset_endpoint_alternatives() {
+    case "$1" in
+        hetzner) echo "https://inference.hetzner.com/api/v1/chat/completions" ;;
     esac
 }
 preset_model() {
     case "$1" in
         ionos)   echo "openai/gpt-oss-120b" ;;
-        hetzner) echo "Qwen/Qwen3.6-35B-A3B-FP8" ;;
+        hetzner) echo "zai-org/GLM-5.3-Flash" ;;
         *) return 1 ;;
     esac
 }
 preset_cost() {
     case "$1" in
         ionos)   echo "0.00034" ;;
-        hetzner) echo "0" ;;
+        # GLM 5.3 Flash: 0,10 EUR je Mio. Token Eingabe, 0,40 EUR Ausgabe
+        # (Reasoning zaehlt als Ausgabe). Bei rund 4000 Token Prompt und
+        # 600 Token Antwort ~0,0006 EUR je Mail. Fuer GLM 5.3 (ohne Flash)
+        # eher 0,004 - dann mit --cost nachziehen.
+        hetzner) echo "0.0006" ;;
         *) return 1 ;;
     esac
 }
 
 ACTION=status
 ARG=""
+MODEL_ARG=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --models)  ACTION=models; shift ;;
-        --model)   ACTION=setmodel; ARG="${2:-}"; shift 2 ;;
+        # --model allein wechselt das Modell; zusammen mit --use oder
+        # --second waehlt es das Modell beim neuen Anbieter, egal in
+        # welcher Reihenfolge die beiden stehen.
+        --model)   MODEL_ARG="${2:-}"; [[ $ACTION == status ]] && ACTION=setmodel; shift 2 ;;
         --use)     ACTION=useprovider; ARG="${2:-}"; shift 2 ;;
+        --second)  ACTION=second; ARG="${2:-}"; shift 2 ;;
         --cost)    ACTION=setcost; ARG="${2:-}"; shift 2 ;;
         --reasoning) ACTION=setreasoning; ARG="${2:-}"; shift 2 ;;
         --timeout) ACTION=settimeout; ARG="${2:-}"; shift 2 ;;
@@ -72,6 +94,7 @@ while [[ $# -gt 0 ]]; do
         *) echo "Unknown option: $1"; echo; usage; exit 1 ;;
     esac
 done
+[[ $ACTION == setmodel ]] && ARG="$MODEL_ARG"
 
 command -v curl >/dev/null || { echo -e "${RED}curl is required${NC}"; exit 1; }
 command -v jq   >/dev/null || { echo -e "${RED}jq is required${NC} - apt install jq"; exit 1; }
@@ -86,6 +109,8 @@ cd "$MAILCOW_DIR" || exit 1
 
 CHECKER="data/ai-checker/ai-mail-checker.php"
 CONF="data/ai-checker/provider.conf"
+SECOND_CONF="data/ai-checker/second-opinion.conf"
+SECOND_CRON="/etc/cron.d/ai-filter-second"
 PROFILE_DIR="data/ai-checker/profiles"
 LUA_SETTINGS="data/conf/rspamd/lua/ai-filter-settings.lua"
 RSPAMD_OPTIONS="data/conf/rspamd/local.d/options.inc"
@@ -139,8 +164,86 @@ mask_token() {
 
 # --- API-Aufrufe -------------------------------------------------------
 list_models() {
-    curl -s --max-time 20 "$BASE/models" -H "Authorization: Bearer $1" \
+    list_models_at "$BASE" "$1"
+}
+list_models_at() {
+    curl -s --max-time 20 "$1/models" -H "Authorization: Bearer $2" \
         | jq -r '.data[]?.id' 2>/dev/null
+}
+
+# Welche der bekannten Adressen eines Anbieters antwortet mit diesem Token?
+# Ohne Treffer die erste - der Test danach sagt dann, was nicht stimmt.
+pick_endpoint() {
+    local provider="$1" token="$2" ep code
+    for ep in $(preset_endpoint "$provider") $(preset_endpoint_alternatives "$provider"); do
+        code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 \
+            "${ep%/chat/completions}/models" -H "Authorization: Bearer $token")
+        if [[ "$code" == "200" ]]; then echo "$ep"; return 0; fi
+    done
+    preset_endpoint "$provider"
+}
+
+# Nach einem fehlgeschlagenen Test: Liegt es am Modellnamen? Dann die
+# Liste zeigen, statt den Betreiber raten zu lassen.
+show_models_hint() {
+    local endpoint="$1" token="$2" provider="$3" found
+    found=$(list_models_at "${endpoint%/chat/completions}" "$token")
+    [[ -n "$found" ]] || return 0
+    echo
+    echo "Modelle bei $provider:"
+    echo "$found" | sed 's/^/  /'
+    echo
+    echo "Waehlen mit:  --model <ID>"
+}
+
+# Datenschutzhinweis vor jedem Anbieter, der Mailinhalte neu bekommt.
+# Kein Enter-Weiterklicken: der Anbietername muss getippt werden.
+privacy_notice() {
+    local provider="$1"
+    echo -e "${RED}=== Datenschutzhinweis ===${NC}"
+    echo
+    echo "Inhalte fremder E-Mails gehen an $provider. Das ist eine Verarbeitung"
+    echo "personenbezogener Daten Dritter. Vorher noetig:"
+    echo
+    echo "  - Auftragsverarbeitungsvertrag nach Art. 28 DSGVO mit dem"
+    echo "    Anbieter, der diesen Dienst abdeckt"
+    echo "  - Verarbeitungsverzeichnis nach Art. 30 anpassen"
+    echo "  - Datenschutzerklaerung anpassen"
+    echo "  - Hostest du Mail fuer andere: Unterauftragsverarbeiter anzeigen"
+    echo
+    if [[ "$provider" == "hetzner" ]]; then
+        echo -e "${YELLOW}Zu Hetzner Inference im Besonderen:${NC} Seit 01.12.2026 ein bezahltes"
+        echo "Angebot. Der AVV wird in der Hetzner Console geschlossen - pruefe,"
+        echo "dass er fuer das Konto gilt, unter dem der Inference-Token laeuft."
+        echo "Betrieben wird in europaeischen Rechenzentren (nicht zwingend in"
+        echo "Deutschland), ohne SLA. Jeder Token hat ab Werk eine Ausgabengrenze"
+        echo "von 10 EUR im Monat: ist sie erreicht, antwortet der Dienst nicht"
+        echo "mehr - in der Hetzner Console anheben, wenn der Filter darauf laeuft."
+        echo
+    fi
+    echo "Verstanden? Dann tippe den Anbieternamen: ${provider}"
+    local confirm
+    read -r -p "> " confirm
+    if [[ "$confirm" != "$provider" ]]; then
+        echo -e "${YELLOW}Abgebrochen${NC} - nichts geaendert"
+        exit 1
+    fi
+    echo
+}
+
+# Token fuer einen Anbieter: den gemerkten, sonst fragen.
+provider_token() {
+    local provider="$1" t=""
+    if [[ -r "$PROFILE_DIR/$provider.token" ]]; then
+        t=$(cat "$PROFILE_DIR/$provider.token")
+        echo -e "${GREEN}[OK]${NC}   Gemerkten Token fuer $provider gefunden" >&2
+    fi
+    if [[ -z "$t" ]]; then
+        echo "API-Token fuer $provider (Eingabe wird nicht angezeigt):" >&2
+        read -r -s -p "> " t
+        echo >&2
+    fi
+    printf '%s' "$t"
 }
 
 # Testanfrage. Prueft in einem Rutsch Endpoint, Token, Modell UND ob der
@@ -330,6 +433,13 @@ status)
     echo    "Kosten:   $COST EUR pro Anfrage"
     echo    "Reasoning: ${REASONING:-(Vorgabe des Anbieters)}"
     echo    "Timeout:  ${TIMEOUT}s"
+    if [[ -f "$SECOND_CONF" ]]; then
+        SECOND_MODEL=$(sed -n 's/^[[:space:]]*model[[:space:]]*=[[:space:]]*//p' "$SECOND_CONF" | head -1)
+        SECOND_EP=$(sed -n 's/^[[:space:]]*endpoint[[:space:]]*=[[:space:]]*//p' "$SECOND_CONF" | head -1)
+        echo -e "Zweitmeinung: ${GREEN}$(provider_name "$SECOND_EP")${NC} ($SECOND_MODEL)$([[ -f $SECOND_CRON ]] || echo -e " ${YELLOW}- Cron fehlt, es wird nichts abgeholt${NC}")"
+    else
+        echo -e "Zweitmeinung: ${DIM}aus${NC}"
+    fi
     if [[ -d "$PROFILE_DIR" ]]; then
         echo "Profile:  $(ls "$PROFILE_DIR"/*.token 2>/dev/null | xargs -rn1 basename | sed 's/\.token$//' | paste -sd', ' -)"
     fi
@@ -381,65 +491,33 @@ setmodel)
     ;;
 
 useprovider)
-    NEW_ENDPOINT=$(preset_endpoint "$ARG") || {
+    preset_endpoint "$ARG" >/dev/null || {
         echo -e "${RED}Unbekannter Anbieter:${NC} ${ARG:-(leer)}"
         echo "Moeglich: ionos, hetzner"
         exit 1
     }
-    NEW_MODEL=$(preset_model "$ARG")
+    NEW_MODEL="${MODEL_ARG:-$(preset_model "$ARG")}"
     NEW_COST=$(preset_cost "$ARG")
 
     if [[ "$ARG" == "$ACTIVE" ]]; then
         echo -e "${YELLOW}$ARG ist bereits aktiv${NC}"
+        [[ -n "$MODEL_ARG" ]] && echo "Nur das Modell wechseln:  ai-filter-model.sh --model $MODEL_ARG"
         exit 0
     fi
 
-    # --- Datenschutzhinweis. Kein Enter-Weiterklicken. ---
+    # Der Auslieferungszustand (IONOS) braucht keinen neuen Hinweis.
     if [[ "$ARG" != "ionos" ]]; then
         echo
-        echo -e "${RED}=== Datenschutzhinweis ===${NC}"
-        echo
-        echo "Du wechselst den Auftragsverarbeiter, an den Inhalte fremder"
-        echo "E-Mails uebermittelt werden. Das ist eine Verarbeitung"
-        echo "personenbezogener Daten Dritter. Vor dem Wechsel noetig:"
-        echo
-        echo "  - Auftragsverarbeitungsvertrag nach Art. 28 DSGVO mit dem"
-        echo "    neuen Anbieter"
-        echo "  - Verarbeitungsverzeichnis nach Art. 30 anpassen"
-        echo "  - Datenschutzerklaerung anpassen"
-        echo
-        if [[ "$ARG" == "hetzner" ]]; then
-            echo -e "${YELLOW}Zu Hetzner Inference im Besonderen:${NC} Das Angebot laeuft unter"
-            echo "\"Experiments\", ohne Abrechnung und ohne SLA. Ohne Vertrag gibt es"
-            echo "auch keinen AVV - fuer echte Fremdkorrespondenz ist das nicht"
-            echo "geeignet, unabhaengig vom EU-Standort. Ausserdem kann der"
-            echo "Dienst jederzeit enden; der Filter faellt dann aus."
-            echo
-        fi
-        echo "Verstanden? Dann tippe den Anbieternamen: ${ARG}"
-        read -r -p "> " confirm
-        if [[ "$confirm" != "$ARG" ]]; then
-            echo -e "${YELLOW}Abgebrochen${NC} - nichts geaendert"
-            exit 1
-        fi
-        echo
+        privacy_notice "$ARG"
     fi
 
-    # Token: gemerkten wiederverwenden, sonst fragen.
-    NEW_TOKEN=""
-    if [[ -r "$PROFILE_DIR/$ARG.token" ]]; then
-        NEW_TOKEN=$(cat "$PROFILE_DIR/$ARG.token")
-        echo -e "${GREEN}[OK]${NC}   Gemerkten Token fuer $ARG gefunden"
-    fi
-    if [[ -z "$NEW_TOKEN" ]]; then
-        echo "API-Token fuer $ARG (Eingabe wird nicht angezeigt):"
-        read -r -s -p "> " NEW_TOKEN
-        echo
-        [[ -n "$NEW_TOKEN" ]] || { echo -e "${RED}Kein Token - abgebrochen${NC}"; exit 1; }
-    fi
+    NEW_TOKEN=$(provider_token "$ARG")
+    [[ -n "$NEW_TOKEN" ]] || { echo -e "${RED}Kein Token - abgebrochen${NC}"; exit 1; }
+    NEW_ENDPOINT=$(pick_endpoint "$ARG" "$NEW_TOKEN")
 
     echo
     if ! run_test "$NEW_ENDPOINT" "$NEW_TOKEN" "$NEW_MODEL"; then
+        show_models_hint "$NEW_ENDPOINT" "$NEW_TOKEN" "$ARG"
         echo
         echo -e "${YELLOW}Nichts geaendert${NC} - der Filter laeuft weiter auf $ACTIVE / $MODEL"
         exit 1
@@ -456,7 +534,117 @@ useprovider)
     write_profile "$NEW_ENDPOINT" "$NEW_MODEL" "$NEW_TOKEN" "$NEW_COST"
     echo
     echo -e "${GREEN}[OK]${NC}   $ACTIVE  ->  $ARG ($NEW_MODEL)"
+    echo -e "${DIM}cost_per_call = $NEW_COST EUR (Schaetzung) - anpassen mit --cost${NC}"
     restart_checker
+    ;;
+
+second)
+    if [[ -z "$ARG" ]]; then
+        echo -e "${RED}--second braucht einen Anbieter${NC} (ionos, hetzner) oder off"
+        exit 1
+    fi
+
+    if [[ "$ARG" == "off" ]]; then
+        rm -f "$SECOND_CONF" "$SECOND_CRON"
+        # Ohne Cron holt niemand mehr ab, was noch im Spool liegt - und
+        # dort liegen Mailinhalte.
+        rm -f data/logs/ai-checker/second-opinion/*.json data/logs/ai-checker/second-opinion/*.tmp 2>/dev/null
+        echo -e "${GREEN}[OK]${NC}   Zweitmeinung aus, Warteschlange geleert"
+        echo -e "${DIM}Die bisherigen Ergebnisse bleiben: ai-filter-compare.sh${NC}"
+        exit 0
+    fi
+
+    preset_endpoint "$ARG" >/dev/null || {
+        echo -e "${RED}Unbekannter Anbieter:${NC} $ARG"
+        echo "Moeglich: ionos, hetzner, off"
+        exit 1
+    }
+    if ! grep -q 'secondOpinionEnqueue' "$CHECKER" || [[ ! -f data/ai-checker/second-opinion.php ]]; then
+        echo -e "${RED}Der installierte Checker kann noch keine Zweitmeinung.${NC}"
+        echo "Zuerst aktualisieren:  ./install.sh --upgrade"
+        exit 1
+    fi
+
+    if [[ "$ARG" == "$ACTIVE" ]]; then
+        # Derselbe Anbieter, anderes Modell: Token und Adresse sind bekannt,
+        # der Datenschutz ist schon geregelt.
+        NEW_TOKEN="$TOKEN"
+        NEW_ENDPOINT="$ENDPOINT"
+        NEW_MODEL="${MODEL_ARG:-}"
+        if [[ -z "$NEW_MODEL" || "$NEW_MODEL" == "$MODEL" ]]; then
+            echo -e "${YELLOW}$MODEL laeuft bereits als erstes Modell${NC} - der Vergleich mit"
+            echo "sich selbst sagt nichts. Ein anderes Modell waehlen:  --model <ID>"
+            exit 1
+        fi
+    else
+        echo
+        echo -e "${DIM}Die Zweitmeinung aendert nichts an der Zustellung, schickt die Mails aber${NC}"
+        echo -e "${DIM}zusaetzlich an einen zweiten Anbieter - der Datenschutz gilt genauso.${NC}"
+        echo
+        privacy_notice "$ARG"
+        NEW_TOKEN=$(provider_token "$ARG")
+        [[ -n "$NEW_TOKEN" ]] || { echo -e "${RED}Kein Token - abgebrochen${NC}"; exit 1; }
+        NEW_ENDPOINT=$(pick_endpoint "$ARG" "$NEW_TOKEN")
+        NEW_MODEL="${MODEL_ARG:-$(preset_model "$ARG")}"
+    fi
+    NEW_COST=$(preset_cost "$ARG")
+
+    echo
+    # Ohne reasoning_effort: der Anbieter nimmt seine Vorgabe. Einstellbar
+    # in second-opinion.conf.
+    if ! REASONING="" run_test "$NEW_ENDPOINT" "$NEW_TOKEN" "$NEW_MODEL"; then
+        show_models_hint "$NEW_ENDPOINT" "$NEW_TOKEN" "$ARG"
+        echo
+        echo -e "${YELLOW}Nichts geaendert${NC}"
+        exit 1
+    fi
+
+    SECOND_BUDGET=10
+    umask 077
+    cat > "$SECOND_CONF" <<EOF
+; Zweitmeinung des AI-Spamfilters: ein zweites Modell bewertet dieselben
+; Mails mit, ohne an der Zustellung etwas zu aendern.
+; Angelegt von ai-filter-model.sh - enthaelt einen API-Token, daher 0600.
+; Ausschalten: ai-filter-model.sh --second off   Auswerten: ai-filter-compare.sh
+endpoint = $NEW_ENDPOINT
+model = $NEW_MODEL
+token = $NEW_TOKEN
+; Geschaetzte Kosten je Mail und Monatsbudget in EUR. Ist das Budget
+; aufgebraucht, pausiert die Zweitmeinung bis zum Monatsersten.
+cost_per_call = $NEW_COST
+monthly_budget = $SECOND_BUDGET
+; low | medium | high, leer = Vorgabe des Anbieters
+reasoning_effort =
+; Sekunden. Kein Rspamd wartet darauf - ob das Modell fuer den Betrieb
+; schnell genug waere, zeigt ai-filter-compare.sh.
+timeout = 60
+EOF
+    chmod 600 "$SECOND_CONF"
+    chown root:root "$SECOND_CONF" 2>/dev/null || true
+    if [[ "$ARG" != "$ACTIVE" ]]; then
+        mkdir -p "$PROFILE_DIR"
+        printf '%s\n' "$NEW_TOKEN" > "$PROFILE_DIR/$ARG.token"
+        chmod 600 "$PROFILE_DIR/$ARG.token"
+        chown root:root "$PROFILE_DIR/$ARG.token" 2>/dev/null || true
+    fi
+
+    cat > "$SECOND_CRON" <<'CRON'
+# Zweitmeinung des AI-Spamfilters: arbeitet minuetlich die Warteschlange ab.
+# Angelegt von ai-filter-model.sh --second, entfernt von --second off.
+* * * * * root /usr/local/bin/ai-filter-compare.sh --run >/dev/null 2>&1
+CRON
+    chmod 644 "$SECOND_CRON"
+    umask 022
+
+    echo
+    echo -e "${GREEN}[OK]${NC}   Zweitmeinung: $ARG ($NEW_MODEL)"
+    echo    "       Zustellung bleibt bei: $ACTIVE ($MODEL)"
+    echo    "       Budget: $SECOND_BUDGET EUR/Monat, etwa $(awk -v b="$SECOND_BUDGET" -v c="$NEW_COST" 'BEGIN{ if (c > 0) printf "%d", b/c; else printf "unbegrenzt viele" }') Mails"
+    echo    "       Einstellungen: $MAILCOW_DIR/$SECOND_CONF"
+    echo
+    echo    "Der Checker legt ab sofort jede frisch bewertete Mail in die Warteschlange,"
+    echo    "minuetlich holt sie ein Cron-Lauf ab. Erste Ergebnisse in ein, zwei Minuten:"
+    echo    "  ai-filter-compare.sh"
     ;;
 
 setcost)

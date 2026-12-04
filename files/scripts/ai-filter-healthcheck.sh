@@ -139,6 +139,29 @@ else
     ERRORS=$((ERRORS + 1))
 fi
 
+# 4b. Zweitmeinung (ai-filter-model.sh --second) - nur, wenn eingeschaltet.
+SECOND_CONF="data/ai-checker/second-opinion.conf"
+if [[ -f "$SECOND_CONF" ]]; then
+    SECOND_MODEL=$(sed -n 's/^[[:space:]]*model[[:space:]]*=[[:space:]]*//p' "$SECOND_CONF" | head -1)
+    echo -e "${GREEN}[OK]${NC} Second opinion active: ${SECOND_MODEL:-?} (delivery unaffected)"
+    PERM=$(stat -c '%a' "$SECOND_CONF" 2>/dev/null)
+    OWNER=$(stat -c '%U' "$SECOND_CONF" 2>/dev/null)
+    if [[ "$PERM" != "600" || "$OWNER" != "root" ]]; then
+        echo -e "${RED}[FAIL]${NC} second-opinion.conf is $OWNER/$PERM - must be root/600 (holds an API token)"
+        echo -e "       ${YELLOW}Fix:${NC} chown root:root $SECOND_CONF && chmod 600 $SECOND_CONF"
+        ERRORS=$((ERRORS + 1))
+    fi
+    if [[ ! -f /etc/cron.d/ai-filter-second ]]; then
+        echo -e "${YELLOW}[WARN]${NC} No cron entry for the second opinion - its queue is never worked off"
+        echo -e "       ${YELLOW}Fix:${NC} ai-filter-model.sh --second off, then switch it on again"
+    fi
+    QUEUED=$(ls data/logs/ai-checker/second-opinion/*.json 2>/dev/null | wc -l)
+    if (( QUEUED > 100 )); then
+        echo -e "${YELLOW}[WARN]${NC} $QUEUED mails waiting for a second opinion - provider slow or down?"
+        echo -e "       Check: ai-filter-compare.sh --errors"
+    fi
+fi
+
 # 5. Check ai-checker container
 if $COMPOSE_CMD ps 2>/dev/null | grep -q "ai-checker.*Up\|ai-checker.*running"; then
     echo -e "${GREEN}[OK]${NC} ai-checker container running"

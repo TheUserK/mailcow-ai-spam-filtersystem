@@ -2051,7 +2051,10 @@ function runFixtures() {
     preg_match_all('/^\s*\'([a-z_]+)\'\s*=>/m', $ret, $m4);
     // 'score', 'action' und 'reason' gehen direkt an respondSuccess().
     // 'whitelist' haengt applyWhitelistDecision() erst danach an.
-    $geliefert = array_merge($m4[1], ['score', 'action', 'reason', 'whitelist']);
+    // Laufzeit, Tokens und Begruendung haengt analyzeWithAI() (bzw.
+    // second-opinion.php) an - sie gehen nur in den Zweitmeinungs-Vergleich.
+    $geliefert = array_merge($m4[1], ['score', 'action', 'reason', 'whitelist',
+        'api_latency_ms', 'api_usage', 'ai_reasoning']);
     $ohneQuelle = array_values(array_diff(array_unique($m3[1]), $geliefert));
     sort($ohneQuelle);
 

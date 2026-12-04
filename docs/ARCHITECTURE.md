@@ -214,6 +214,8 @@ Incoming Email
 |   |   +-- ai-mail-checker.php           # PHP analysis script (incl. API key + all config constants)
 |   |   +-- router.php                       # HTTP router
 |   |   +-- provider.conf                    # active model/provider (root 0600, not in git)
+|   |   +-- second-opinion.conf              # second model for comparison, optional (root 0600, not in git)
+|   |   +-- second-opinion.php               # works off the second-opinion queue (CLI only, via cron)
 |   |   +-- brand_domains.txt                # generated Majestic-Million brand list (not shipped, not in git)
 |   |   +-- business_context.json            # what each of your own domains does (ai-filter-context.sh, operator-editable)
 |   |   +-- domain_ranks.sqlite              # sender-domain web-reputation lookup (ai-filter-rank.sh, not shipped, not in git)
@@ -240,6 +242,8 @@ Incoming Email
 |       +-- monthly_budget.json     # Budget tracking
 |       +-- verdict_cache.sqlite    # model answers for identical mails, 24 h (hash + verdict only)
 |       +-- relationship.sqlite     # recipient feedback + sender history (see CONFIGURATION.md)
+|       +-- second-opinion/         # queue for the second opinion (mail context, deleted once processed)
+|       +-- second-opinion.log      # both models' verdicts side by side (ai-filter-compare.sh)
 +-- docker-compose.override.yml     # Container definition
 ```
 

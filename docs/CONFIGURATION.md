@@ -1357,6 +1357,83 @@ the file holds your API token. `ai-filter-healthcheck.sh` fails if those
 permissions are wrong. `install.sh` never touches the file, so a `--reinstall`
 keeps your choice.
 
+## Second opinion (second-opinion.conf)
+
+A second model judges the same mail as the active one, for comparison only.
+Nothing it says reaches Rspamd.
+
+```bash
+ai-filter-model.sh --second hetzner --model zai-org/GLM-5.3-Flash
+ai-filter-model.sh --second ionos --model Qwen/Qwen3.5-397B-A17B   # same provider, other model
+ai-filter-model.sh --second off
+```
+
+`--second` tests the model against the live API first (and lists the models on
+offer if the name is wrong), then writes `data/ai-checker/second-opinion.conf`
+(root, `0600` - it holds the token) and `/etc/cron.d/ai-filter-second`:
+
+```ini
+endpoint = https://inference.hetzner.com/v1/chat/completions
+model = zai-org/GLM-5.3-Flash
+token = ...
+cost_per_call = 0.0006     ; estimate per mail, feeds the budget below
+monthly_budget = 10        ; EUR; when used up, the second opinion pauses until the 1st
+reasoning_effort =         ; low | medium | high, empty = provider default
+timeout = 60               ; seconds - nobody waits for this answer
+```
+
+Edit the file directly to change these; it is read fresh on every run.
+
+**How it runs.** After the checker has logged a mail the active model judged
+*freshly* (`analysis_source = ai`), it writes a job to
+`data/logs/ai-checker/second-opinion/` and answers Rspamd - that is all the
+delivery path ever does. Cache hits, local decisions and fail-open results get
+no second opinion: the first would count one spam wave a hundred times, the
+others have no model verdict to compare. Every minute, cron runs
+`ai-filter-compare.sh --run`, which starts `second-opinion.php` *inside* the
+ai-checker container for at most 50 seconds. That process:
+
+- builds the request with `aiRequestPayload()` - the identical system and user
+  prompt the active model got, only endpoint, model and token swapped,
+- sends it once (a rejected `response_format` is retried once without, as in
+  operation), at most one call per 0.7 s (Hetzner allows 100 per minute),
+- runs the answer through `scoreAiAnalysis()`, the whitelist decision and the
+  per-mailbox scale, exactly as the router does, and works out where the mail
+  would have landed (`inbox` / `junk` / `reject`),
+- writes one line with both verdicts to `second-opinion.log`, and deletes the
+  job.
+
+It writes nothing to the verdict cache, the latency statistics, the
+relationship database or `errors.log`. A `Reject allowed` note that the scoring
+would log goes into the comparison line instead.
+
+**Limits.** At most `SECOND_OPINION_SPOOL_MAX` (500) jobs wait; beyond that the
+checker queues nothing new. Jobs older than six hours are dropped (`stale`).
+Without `second-opinion.conf` the worker deletes any jobs left over.
+
+**Reading the result:**
+
+```bash
+ai-filter-compare.sh              # summary
+ai-filter-compare.sh --diff       # mail that would have landed elsewhere
+ai-filter-compare.sh --category   # different category, same or different landing
+ai-filter-compare.sh --errors     # timeouts, HTTP errors, parse errors
+ai-filter-compare.sh --days 7     # only the last week
+```
+
+The summary shows a 3x3 table (active model's landing vs. the second
+opinion's), the share of identical results and categories, how often the
+second model is stricter or milder, the most frequent category changes,
+latency (median, 95th percentile, max) and tokens per mail for both, and an
+estimated price per mail for known Hetzner models. It warns when the second
+model's 95th-percentile latency is above `api_timeout` - such a model would
+leave one mail in twenty unjudged in operation - and when answers hit the
+token limit because the model thinks too long.
+
+What to look at before switching: every line in `--diff` where the second
+opinion says `reject` and the active model does not. One genuine mail there is
+a reason not to switch, or not before the thresholds have been looked at again.
+
 ## ai-mail-checker.php constants
 
 | Constant | Default | Description |
@@ -1369,6 +1446,8 @@ keeps your choice.
 | `LOCAL_DOMAINS_FILE` | `local_domains.json` | Your active mailcow domains, exported hourly by `ai-filter-domains.sh`. Since 12.11. the checker reads this file instead of querying the mailcow database, and the container no longer carries the database password |
 | `MAILCOW_DB_HOST` / `MAILCOW_DB_NAME` / `MAILCOW_DB_USER` | `mysql` / `$MAILCOW_DBNAME` / `$MAILCOW_DBUSER` | Legacy fallback only: used when the export file is missing **and** an older `docker-compose.override.yml` still passes `MAILCOW_DBPASS` |
 | `MONTHLY_BUDGET_EUR` | `50` | Monthly budget in EUR |
+| `SECOND_OPINION_SPOOL_MAX` | `500` | Jobs the second-opinion queue holds at most; beyond that the checker queues nothing new. See [Second opinion](#second-opinion-second-opinionconf) |
+| `SECOND_OPINION_MAX_AGE` | `21600` | Seconds after which a queued second-opinion job is dropped instead of processed |
 | `AVG_COST_PER_CALL_EUR` | `0.00034` | Estimated cost per API call, used to derive the monthly call limit. Depends on the model, so a provider profile overrides it; `0` disables the limit |
 | `MAX_SPAM_POINTS` | `4.0` | Max score the AI can add for `legitimate`/`transactional`/`personal` (`newsletter`/`marketing` get `MAX_SPAM_POINTS + 1.0`; the attackable categories use `MAX_PHISHING_POINTS` instead, see below) |
 | `MAX_HAM_POINTS` | `3.0` | Max score the AI can *subtract* for confident ham. Forfeited (clipped to 0) when the mail is nothing but a link from a freemail first contact, when it carries prompt injection, or - since 16.09. - when it claims a thread that does not exist here (`fake-thread` or `fake-thread-foreign-ref`). On 15.09. a bare "Re:" with no content was categorised `personal` and got 0.72 points *deducted*, while Rspamd alone already stood at 7.98. The discount falls away; no surcharge is added and nothing becomes rejectable |

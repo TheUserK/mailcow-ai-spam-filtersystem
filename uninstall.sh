@@ -77,11 +77,12 @@ fi
 # Remove PHP scripts + config leftovers. Any of these can hold your API key:
 # ai-mail-checker.php as of v3, provider.conf and profiles/ once a provider
 # was switched, config.ini on pre-v3 installs.
-read -p "Delete ai-mail-checker.php, router.php, provider.conf and profiles (contain your API key)? (y/N): " delete_php
+read -p "Delete ai-mail-checker.php, router.php, provider.conf, second-opinion.conf and profiles (contain your API key)? (y/N): " delete_php
 if [[ $delete_php =~ ^[Yy]$ ]]; then
     rm -f data/ai-checker/*.php
     rm -f data/ai-checker/config.ini
     rm -f data/ai-checker/provider.conf
+    rm -f data/ai-checker/second-opinion.conf
     rm -rf data/ai-checker/profiles
     rm -f data/ai-checker/Dockerfile
     echo -e "${GREEN}[OK]${NC} PHP scripts and config deleted"
@@ -90,7 +91,7 @@ else
 fi
 
 rm -f data/ai-checker/trusted_sender_profiles.json.example
-rm -f data/ai-checker/feedback-import.php data/ai-checker/feedback_exclude.txt.example
+rm -f data/ai-checker/feedback-import.php data/ai-checker/feedback_exclude.txt.example data/ai-checker/second-opinion.php
 rm -f data/ai-checker/feedback_exclude.txt
 rm -f data/ai-checker/trusted_sender_profiles.json
 rm -f data/ai-checker/business_context.json
@@ -98,6 +99,9 @@ rm -f data/ai-checker/brand_domains.txt
 rm -f data/ai-checker/domain_ranks.sqlite
 rm -f data/ai-checker/local_domains.json
 rm -f data/ai-checker/update.conf
+# Warteschlange der Zweitmeinung: enthaelt Mailinhalte, gehoert nie
+# aufgehoben - auch wenn die Logs bleiben sollen.
+rm -rf data/logs/ai-checker/second-opinion
 
 rmdir data/ai-checker 2>/dev/null || true
 
@@ -112,7 +116,7 @@ rm -f /usr/local/bin/ai-filter-*.sh
 rm -f /etc/logrotate.d/ai-filter
 # Ohne das laufen die Cron-Eintraege weiter und rufen geloeschte Skripte
 # auf - taeglich eine Fehlermail an root, ohne erkennbaren Absender.
-rm -f /etc/cron.d/ai-filter-report /etc/cron.d/ai-filter-brands /etc/cron.d/ai-filter-context /etc/cron.d/ai-filter-rank /etc/cron.d/ai-filter-image /etc/cron.d/ai-filter-feedback /etc/cron.d/ai-filter-domains /etc/cron.d/ai-filter-version
+rm -f /etc/cron.d/ai-filter-report /etc/cron.d/ai-filter-brands /etc/cron.d/ai-filter-context /etc/cron.d/ai-filter-rank /etc/cron.d/ai-filter-image /etc/cron.d/ai-filter-feedback /etc/cron.d/ai-filter-domains /etc/cron.d/ai-filter-version /etc/cron.d/ai-filter-second
 docker image rm mailcow-ai-checker:rollback >/dev/null 2>&1 || true
 echo -e "${GREEN}[OK]${NC} Scripts and cron entries removed"
 

@@ -148,8 +148,12 @@ Because it is a separate file, `install.sh --reinstall` cannot silently reset it
 The API is OpenAI-compatible, so other providers work too:
 
 ```bash
-ai-filter-model.sh --use hetzner
+ai-filter-model.sh --use hetzner                               # preset: GLM 5.3 Flash
+ai-filter-model.sh --use hetzner --model zai-org/GLM-5.3       # or pick the model in one go
 ```
+
+If the test request fails because of the model name, the script lists the
+models the provider offers instead of making you guess.
 
 > [!WARNING]
 > Switching provider means mail content is sent to a **different processor**.
@@ -163,6 +167,33 @@ provider does not support structured outputs, the checker notices the `400` and
 retries once without the schema rather than failing the analysis.
 
 See [docs/CONFIGURATION.md](docs/CONFIGURATION.md) for the full reference.
+
+### Trying another model first: the second opinion
+
+Every threshold in this filter is calibrated against the model it runs on. A
+different model means something else by the same `0.90`, so switching blind
+can turn a junked mail into a rejected one. Before switching, let the new model
+judge the same mail alongside the current one:
+
+```bash
+ai-filter-model.sh --second hetzner --model zai-org/GLM-5.3-Flash
+ai-filter-compare.sh              # agreement, where mail would have landed, latency, tokens
+ai-filter-compare.sh --diff       # every mail that would have landed elsewhere - read these
+ai-filter-model.sh --second off
+```
+
+Delivery stays with the active model. The checker only drops a job into a
+queue and answers Rspamd as before; a cron job picks the queue up every minute
+inside the container, sends the **identical prompt** to the second model, runs
+its answer through the same scoring, whitelist and per-mailbox thresholds, and
+logs both verdicts side by side (`second-opinion.log`). The PHP workers that
+serve Rspamd never wait for the second provider - if it is slow or down, only
+the queue grows, and that is capped. It has its own monthly budget (10 EUR by
+default) and does not touch the primary one.
+
+The second opinion sends mail content to a second processor, so the same
+privacy rules apply as for a switch; the script says so and asks you to type
+the provider name. See [docs/CONFIGURATION.md](docs/CONFIGURATION.md#second-opinion-second-opinionconf).
 
 ## How It Works
 
@@ -196,6 +227,7 @@ ai-filter-log.sh -n 500           # Reaches back into the rotated logs (7 days)
 ai-filter-log.sh -e               # errors.log instead
 
 ai-filter-stats.sh                # Summary: sources, categories, score spread, budget
+ai-filter-compare.sh              # Active model vs. second opinion (if switched on)
 ai-filter-test.sh                 # End-to-end check against the running checker
 ai-filter-healthcheck.sh          # Health check (can run via cron)
 ai-filter-model.sh                # Which model/provider is active
@@ -551,6 +583,13 @@ above the reject threshold, so the AI can check it for a hijacked account.
 
 **Outgoing mail from your own authenticated users is never analysed** and
 never reaches the AI provider.
+
+While a **second opinion** is switched on (`ai-filter-model.sh --second`), the
+same data also goes to that second provider - for mail the first model has
+just judged, not for cache hits or local decisions. Until it is picked up, the
+job (mail context included) waits in `data/logs/ai-checker/second-opinion/`
+(root, `0600`) for about a minute; it is deleted once processed, after six
+hours at the latest, and immediately on `--second off`.
 
 ### Logging
 

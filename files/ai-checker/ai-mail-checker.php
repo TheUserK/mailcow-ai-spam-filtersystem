@@ -111,6 +111,30 @@ define('LOCAL_DOMAINS_CACHE', '/var/log/ai-checker/local_domains.json');
 // Die letzten erfolgreichen API-Antwortzeiten - siehe firstAttemptTimeout().
 define('LATENCY_FILE', '/var/log/ai-checker/api_latency.json');
 
+// ---------------------------------------------------------------------
+//  Zweitmeinung: ein zweites Modell bewertet dieselben Mails mit, ohne
+//  an der Zustellung etwas zu aendern. Eingeschaltet wird sie mit
+//  "ai-filter-model.sh --second hetzner --model ID"; das legt
+//  second-opinion.conf an (Endpoint, Modell, Token - daher root/0600,
+//  wie provider.conf). Fehlt die Datei, ist die Zweitmeinung aus.
+//
+//  Der Checker legt je Mail, die das erste Modell frisch bewertet hat,
+//  einen Auftrag in SECOND_OPINION_SPOOL ab und antwortet Rspamd sofort.
+//  Den Aufruf beim zweiten Anbieter macht second-opinion.php, minuetlich
+//  per Cron in diesem Container gestartet - nie einer der
+//  PHP_CLI_SERVER_WORKERS, die die Zustellung bedienen. Ergebnis:
+//  SECOND_OPINION_LOG, auszuwerten mit ai-filter-compare.sh.
+// ---------------------------------------------------------------------
+define('SECOND_OPINION_CONF', '/app/second-opinion.conf');
+define('SECOND_OPINION_SPOOL', '/var/log/ai-checker/second-opinion');
+define('SECOND_OPINION_LOG', '/var/log/ai-checker/second-opinion.log');
+define('SECOND_OPINION_BUDGET_FILE', '/var/log/ai-checker/second_opinion_budget.json');
+// Mehr Auftraege nimmt der Spool nicht an. Haengt der zweite Anbieter,
+// waechst sonst ein Verzeichnis voller Mailinhalte.
+define('SECOND_OPINION_SPOOL_MAX', 500);
+// Aeltere Auftraege werden verworfen statt nachgeholt.
+define('SECOND_OPINION_MAX_AGE', 6 * 3600);
+
 // Betreff und Body-Auszug in stats.log schreiben? Das sind Inhaltsdaten von
 // Absendern, die dem nie zugestimmt haben - daher standardmaessig AUS.
 // Nur zum Debuggen kurzzeitig einschalten, und dann wieder ausschalten.
@@ -597,6 +621,10 @@ logStats($requestId, [
     'business_hint' => !empty($result['business_hint']),
     'whitelist' => $result['whitelist'] ?? null,
 ]);
+
+// Zweitmeinung: nur ein Auftrag im Spool, der Aufruf selbst kommt spaeter
+// und anderswo - siehe SECOND_OPINION_CONF.
+secondOpinionEnqueue($requestId, $mail, $localResult, $result);
 
 respondSuccess(
     $result['score'],
@@ -2365,9 +2393,14 @@ function buildUserPrompt(array $mail, array $localContext) {
     ];
 }
 
-function analyzeWithAI(array $mail, array $localContext, $requestId) {
-
-    $systemPrompt = <<<'PROMPT'
+// ---------------------------------------------------------------------
+//  Systemprompt und Anfrage stehen in eigenen Funktionen, damit die
+//  Zweitmeinung (second-opinion.php) dem zweiten Modell Wort fuer Wort
+//  dasselbe schickt wie analyzeWithAI() dem ersten. Ein Vergleich mit
+//  einem anders formulierten Prompt saehe nur den Prompt, nicht das Modell.
+// ---------------------------------------------------------------------
+function aiSystemPrompt() {
+    return <<<'PROMPT'
 Du bist ein vorsichtiger E-Mail-Spam-Analyst.
 Schaetze, wie wahrscheinlich diese Mail unerwuenschter Spam, Phishing oder Betrug ist.
 
@@ -3096,15 +3129,16 @@ Betreiber-Regel ist kein Echtheitsbeleg und keine Begruendung fuer Ham.
 "reasoning" kurz halten, hoechstens rund 150 Zeichen - das Feld dient der
 Nachvollziehbarkeit im Log, nicht der Herleitung.
 PROMPT;
+}
 
-    $prompt          = buildUserPrompt($mail, $localContext);
-    $userPrompt      = $prompt['text'];
+function aiRequestPayload(array $mail, array $localContext, $model, $reasoningEffort) {
+    $prompt = buildUserPrompt($mail, $localContext);
 
     $payload = [
-        'model' => AI_MODEL,
+        'model' => $model,
         'messages' => [
-            ['role' => 'system', 'content' => $systemPrompt],
-            ['role' => 'user',   'content' => $userPrompt],
+            ['role' => 'system', 'content' => aiSystemPrompt()],
+            ['role' => 'user',   'content' => $prompt['text']],
         ],
         'temperature' => 0.0,
         // max_tokens ist bei IONOS deprecated und faellt ohne Wert auf 16
@@ -3126,9 +3160,72 @@ PROMPT;
         ],
     ];
 
-    if (AI_REASONING_EFFORT !== '') {
-        $payload['reasoning_effort'] = AI_REASONING_EFFORT;
+    if ($reasoningEffort !== '') {
+        $payload['reasoning_effort'] = $reasoningEffort;
     }
+    return $payload;
+}
+
+// Die Antwort des Anbieters in ein Urteil zerlegen. Gibt immer die
+// rohe Antwort und den bereinigten Inhalt mit zurueck - wer den Fehler
+// protokolliert, braucht beides. 'analysis' ist null, wenn sich auch
+// aus einer abgeschnittenen Antwort nichts retten liess.
+function parseAiAnswer($body) {
+    $apiResponse = json_decode((string)$body, true);
+    if (!is_array($apiResponse)) {
+        $apiResponse = [];
+    }
+    $content = (string)($apiResponse['choices'][0]['message']['content'] ?? '');
+    $content = trim(preg_replace('/```json\s*|\s*```/', '', $content));
+    if (preg_match('/\{[\s\S]*\}/', $content, $m)) {
+        $content = $m[0];
+    }
+
+    $content = sanitizeAiNumberWords($content);
+
+    $analysis = json_decode($content, true);
+
+    // Abgeschnittene Antworten sind der haeufigste Parse-Fehler: die Zahlen
+    // stehen am Anfang und sind laengst vollstaendig, nur das "reasoning" am
+    // Ende bricht mitten im Satz ab. Die Mail deswegen unbewertet zu lassen
+    // waere Verschwendung - also die Felder herausfischen.
+    $recovered = false;
+    if (!is_array($analysis) || !isset($analysis['spam_probability'])) {
+        $salvaged = recoverTruncatedAnalysis($content);
+        if ($salvaged !== null) {
+            $analysis = $salvaged;
+            $recovered = true;
+        }
+    }
+    if (!is_array($analysis) || !isset($analysis['spam_probability'])) {
+        $analysis = null;
+    }
+
+    return [
+        'analysis'  => $analysis,
+        'recovered' => $recovered,
+        'content'   => $content,
+        'response'  => $apiResponse,
+    ];
+}
+
+// Tokenverbrauch einer Antwort. Reasoning-Tokens rechnen die meisten
+// Anbieter als Ausgabe ab - deshalb getrennt, sonst sieht ein
+// nachdenkendes Modell im Vergleich billiger aus, als es ist.
+function aiUsage(array $apiResponse) {
+    $usage = $apiResponse['usage'] ?? [];
+    return [
+        'prompt'     => isset($usage['prompt_tokens']) ? (int)$usage['prompt_tokens'] : null,
+        'completion' => isset($usage['completion_tokens']) ? (int)$usage['completion_tokens'] : null,
+        'reasoning'  => isset($usage['completion_tokens_details']['reasoning_tokens'])
+            ? (int)$usage['completion_tokens_details']['reasoning_tokens'] : null,
+        'cached'     => isset($usage['prompt_tokens_details']['cached_tokens'])
+            ? (int)$usage['prompt_tokens_details']['cached_tokens'] : null,
+    ];
+}
+
+function analyzeWithAI(array $mail, array $localContext, $requestId) {
+    $payload = aiRequestPayload($mail, $localContext, AI_MODEL, AI_REASONING_EFFORT);
 
     // --- Ein Call, ein Retry. ---
     // Ausnahme: lehnt ein Anbieter das Schema mit einem 400er ab, wird
@@ -3143,7 +3240,7 @@ PROMPT;
     // ein zweites Mal gefragt, wenn dafuer auch Zeit uebrig ist.
     $deadline = microtime(true) + API_TIMEOUT;
 
-    $result = null; $httpCode = 0; $curlErr = ''; $schemaDropped = false;
+    $result = null; $httpCode = 0; $curlErr = ''; $schemaDropped = false; $latencyMs = null;
     for ($attempt = 1; $attempt <= 2; $attempt++) {
         $remaining = (int)ceil($deadline - microtime(true));
         // Der erste Versuch bekommt nur so viel Zeit, wie eine normale
@@ -3184,6 +3281,7 @@ PROMPT;
 
         if ($httpCode === 200) {
             recordApiLatency(microtime(true) - $started);
+            $latencyMs = (int)round((microtime(true) - $started) * 1000);
             break;
         }
 
@@ -3218,31 +3316,13 @@ PROMPT;
         return failOpenResponse($mail, $localContext, "api-error-http-$httpCode");
     }
 
-    $apiResponse = json_decode($result, true);
-    $content = $apiResponse['choices'][0]['message']['content'] ?? '';
-    $content = trim(preg_replace('/```json\s*|\s*```/', '', $content));
-    if (preg_match('/\{[\s\S]*\}/', $content, $m)) {
-        $content = $m[0];
-    }
+    $parsed      = parseAiAnswer($result);
+    $apiResponse = $parsed['response'];
+    $content     = $parsed['content'];
+    $analysis    = $parsed['analysis'];
+    $recovered   = $parsed['recovered'];
 
-    $content = sanitizeAiNumberWords($content);
-
-    $analysis = json_decode($content, true);
-
-    // Abgeschnittene Antworten sind der haeufigste Parse-Fehler: die Zahlen
-    // stehen am Anfang und sind laengst vollstaendig, nur das "reasoning" am
-    // Ende bricht mitten im Satz ab. Die Mail deswegen unbewertet zu lassen
-    // waere Verschwendung - also die Felder herausfischen.
-    $recovered = false;
-    if (!is_array($analysis) || !isset($analysis['spam_probability'])) {
-        $salvaged = recoverTruncatedAnalysis($content);
-        if ($salvaged !== null) {
-            $analysis = $salvaged;
-            $recovered = true;
-        }
-    }
-
-    if (!is_array($analysis) || !isset($analysis['spam_probability'])) {
+    if ($analysis === null) {
         // finish_reason und Tokenverbrauch mitschreiben. Ohne die beiden
         // sieht ein leerer Inhalt genauso aus wie Muell vom Anbieter -
         // dabei ist "reasoning hat das Budget aufgebraucht" (finish_reason
@@ -3272,7 +3352,12 @@ PROMPT;
         verdictCachePut(verdictCacheKey($mail, $localContext), $analysis);
     }
 
-    return scoreAiAnalysis($mail, $localContext, $analysis, $requestId);
+    $scored = scoreAiAnalysis($mail, $localContext, $analysis, $requestId);
+    // Fuer die Zweitmeinung: wie lange und wie teuer war das hier?
+    $scored['api_latency_ms'] = $latencyMs;
+    $scored['api_usage']      = aiUsage($apiResponse);
+    $scored['ai_reasoning']   = cleanTextValue($analysis['reasoning'] ?? '');
+    return $scored;
 }
 
 // Score a parsed model response separately from the provider request so the
@@ -7116,6 +7201,113 @@ function respondError($message) {
     exit;
 }
 
+// ---------------------------------------------------------------------
+//  Zweitmeinung - siehe SECOND_OPINION_CONF.
+// ---------------------------------------------------------------------
+function secondOpinionSetting($key) {
+    static $conf = null;
+    if ($conf === null) {
+        $conf = [];
+        if (is_readable(SECOND_OPINION_CONF)) {
+            $parsed = parse_ini_file(SECOND_OPINION_CONF, false, INI_SCANNER_RAW);
+            if (is_array($parsed)) {
+                $conf = $parsed;
+            }
+        }
+    }
+    $value = $conf[$key] ?? '';
+    return is_string($value) ? trim($value) : '';
+}
+
+function secondOpinionEnabled() {
+    return secondOpinionSetting('endpoint') !== ''
+        && secondOpinionSetting('model') !== ''
+        && secondOpinionSetting('token') !== '';
+}
+
+// Wo landet die Mail mit diesem Beitrag? In der Skala des Postfachs, also
+// nach realScoreDelta(). Eine Whitelist-Zustellung setzt Rspamd ausser
+// Kraft. Abgewiesen wird nur, wo AI_MAY_REJECT es zulaesst - sonst
+// kappt scoreAiAnalysis() den Beitrag ohnehin unter der Schwelle.
+function mailOutcome(array $mail, $delta, $whitelistVerdict = '') {
+    if ($whitelistVerdict === 'deliver') {
+        return 'inbox';
+    }
+    $thr    = $mail['thresholds'] ?? [];
+    $junk   = floatval($thr['junk'] ?? JUNK_FLOOR);
+    $reject = floatval($thr['reject'] ?? REJECT_THRESHOLD);
+    $total  = floatval($mail['rspamd_score_raw'] ?? $mail['rspamd_score'] ?? 0) + floatval($delta);
+    if ($total >= $reject) {
+        return 'reject';
+    }
+    return $total >= $junk ? 'junk' : 'inbox';
+}
+
+// Was von einem Urteil in den Vergleich gehoert - fuer beide Modelle
+// dieselben Felder, damit ai-filter-compare.sh sie nebeneinanderlegen kann.
+function secondOpinionVerdict(array $mail, array $result) {
+    $whitelist = (string)($result['whitelist']['verdict'] ?? '');
+    return [
+        'category'         => (string)($result['category'] ?? 'unknown'),
+        'confidence'       => round(floatval($result['confidence'] ?? 0), 2),
+        'spam_probability' => isset($result['spam_probability'])
+            ? round(floatval($result['spam_probability']), 2) : null,
+        'score'            => round(floatval($result['score'] ?? 0), 2),
+        'model_score'      => isset($result['model_score']) ? round(floatval($result['model_score']), 2) : null,
+        'outcome'          => mailOutcome($mail, $result['score'] ?? 0, $whitelist),
+        'reject_eligible'  => !empty($result['reject_eligible']),
+        'reject_path'      => (string)($result['reject_path'] ?? ''),
+        'claimed_brand'    => (string)($result['claimed_brand'] ?? ''),
+        'offer_type'       => (string)($result['offer_type'] ?? ''),
+        'red_flags'        => array_slice(normalizeStringList($result['red_flags'] ?? []), 0, 5),
+        'reasoning'        => mb_substr((string)($result['ai_reasoning'] ?? ''), 0, 200),
+        'latency_ms'       => $result['api_latency_ms'] ?? null,
+        'usage'            => $result['api_usage'] ?? null,
+    ];
+}
+
+// Legt den Auftrag ab. Nur fuer Mails, die das erste Modell gerade frisch
+// bewertet hat: Lokale Entscheidungen haben kein Modellurteil, ein
+// Treffer im Verdict-Cache waere dieselbe Mail ein zweites Mal (bei einer
+// Spamwelle hundertfach), und ein Fail-open hat nichts zu vergleichen.
+// Darf die Zustellung nie aufhalten - jeder Fehler wird geschluckt.
+function secondOpinionEnqueue($requestId, array $mail, array $localContext, array $result) {
+    if (($result['analysis_source'] ?? '') !== 'ai' || !secondOpinionEnabled()) {
+        return false;
+    }
+    if (!is_dir(SECOND_OPINION_SPOOL) && !@mkdir(SECOND_OPINION_SPOOL, 0700, true)) {
+        return false;
+    }
+    $waiting = @glob(SECOND_OPINION_SPOOL . '/*.json');
+    if (is_array($waiting) && count($waiting) >= SECOND_OPINION_SPOOL_MAX) {
+        return false;
+    }
+
+    $job = json_encode([
+        'id'       => $requestId,
+        'queued'   => time(),
+        'model'    => AI_MODEL,
+        'endpoint' => parse_url(AI_API_ENDPOINT, PHP_URL_HOST) ?: '',
+        'mail'     => $mail,
+        'local'    => $localContext,
+        'primary'  => secondOpinionVerdict($mail, $result),
+    ], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE | JSON_PARTIAL_OUTPUT_ON_ERROR);
+    if ($job === false) {
+        return false;
+    }
+
+    // Erst unter anderem Namen schreiben, dann umbenennen: der Worker
+    // sieht nur vollstaendige Auftraege.
+    $name = sprintf('%s/%d-%s', SECOND_OPINION_SPOOL, time(), preg_replace('/[^a-z0-9]/i', '', $requestId));
+    $old = umask(077);
+    $ok = @file_put_contents($name . '.tmp', $job) !== false && @rename($name . '.tmp', $name . '.json');
+    umask($old);
+    if (!$ok) {
+        @unlink($name . '.tmp');
+    }
+    return $ok;
+}
+
 function logStats($requestId, $data) {
     $from = $data['from'] ?? '';
     $to = $data['to'] ?? '';
@@ -7291,6 +7483,14 @@ function logStats($requestId, $data) {
 }
 
 function logError($requestId, $message, $context = []) {
+    // Laeuft scoreAiAnalysis() fuer die Zweitmeinung, gehoert ein
+    // "Reject allowed" nicht ins errors.log - dort stuende es unter der
+    // Request-ID einer Mail, die gar nicht abgewiesen wurde. Die Notiz
+    // landet stattdessen in der Zeile der Zweitmeinung.
+    if (defined('AI_SECOND_OPINION_RUN')) {
+        $GLOBALS['secondOpinionNotes'][] = $message;
+        return;
+    }
     $entry = [
         'timestamp' => date('c'),
         'id' => $requestId,

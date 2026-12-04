@@ -336,6 +336,10 @@ cp "$SCRIPT_DIR/files/ai-checker/trusted_sender_profiles.json.example" data/ai-c
 # Uebernimmt das Sortierverhalten der Empfaenger (ai-filter-feedback.sh).
 cp "$SCRIPT_DIR/files/ai-checker/feedback-import.php" data/ai-checker/
 cp "$SCRIPT_DIR/files/ai-checker/feedback_exclude.txt.example" data/ai-checker/
+# Zweitmeinung (ai-filter-model.sh --second): arbeitet die Warteschlange ab,
+# die der Checker fuer ein zweites Modell anlegt. Ohne second-opinion.conf
+# tut er nichts.
+cp "$SCRIPT_DIR/files/ai-checker/second-opinion.php" data/ai-checker/
 # Build-Context fuer den ai-checker-Container (bringt pdo_mysql mit,
 # das im offiziellen php:8.2-cli-Image fehlt)
 cp "$SCRIPT_DIR/files/ai-checker/Dockerfile" data/ai-checker/
@@ -349,6 +353,7 @@ sed -i "s|define('AI_API_TOKEN_DEFAULT', '')|define('AI_API_TOKEN_DEFAULT', '$AI
 
 chmod 644 data/ai-checker/router.php data/ai-checker/trusted_sender_profiles.json.example data/ai-checker/Dockerfile
 chmod 644 data/ai-checker/feedback-import.php data/ai-checker/feedback_exclude.txt.example
+chmod 644 data/ai-checker/second-opinion.php
 chmod 600 data/ai-checker/ai-mail-checker.php
 echo -e "${GREEN}[OK]${NC} PHP scripts installed (API key embedded in ai-mail-checker.php)"
 
@@ -934,7 +939,8 @@ echo "  ai-filter-log.sh       Recent verdicts (-h for filters)"
 echo "  ai-filter-stats.sh     Summary"
 echo "  ai-filter-test.sh      End-to-end check"
 echo "  ai-filter-healthcheck.sh  Health check (also: install.sh --check)"
-echo "  ai-filter-model.sh     Show or change the model / AI provider"
+echo "  ai-filter-model.sh     Show or change the model / AI provider; --second for a second opinion"
+echo "  ai-filter-compare.sh   Compare the active model with the second opinion"
 echo "  ai-filter-report.sh    Cases where the filter contradicts itself"
 echo "  ai-filter-context.sh   Recipient context; --hint sets what only you know"
 echo "  ai-filter-whitelist.sh Senders that are always delivered unless the account is abused"
