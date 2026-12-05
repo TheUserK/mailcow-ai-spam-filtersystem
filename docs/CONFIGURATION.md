@@ -681,6 +681,27 @@ Code kann `operator-reject-rule` nicht mehr entstehen, wenn ohne die Links
 höchstens 200 Zeichen Text übrig bleiben (`linkOnlyMail()`). Die echten
 Hotel-Maschen haben immer Text: Anrede als Unterkunft, Beschwerde, Buchung.
 
+**Eine Listenmail wird von einer Regel nur einsortiert, nie abgewiesen**
+(seit 05.12.). Hat die Mail einen `List-Unsubscribe`- oder `List-Id`-Kopf und
+meldet das Modell einen Regel-Treffer, entsteht kein `operator-reject-rule`.
+Die Mail landet trotzdem im Junk – die Regel sagt ja „unerwünscht“ –, auch in
+sonst geschützten Kategorien (nicht bei der Antwort auf eigene Post und nicht,
+wenn der Empfänger den Absender selbst aus dem Junk geholt hat). Der
+`ai-confident`-Pfad bleibt in diesem Fall ebenfalls zu: Die Spam-Sicherheit
+des Modells ist von derselben Lesart gefärbt. Andere starke Belege
+(Blockliste, Markenfälschung …) weisen wie bisher ab.
+
+Anlass: Vom 04. auf den 05.12. lief GLM 5.3 Flash als Zweitmeinung neben
+gpt-oss-120b. Beide haben die Hotel-Regel je einmal verdreht, beide an einem
+Newsletter, der den Empfänger als **Gast** anspricht – gpt-oss den
+Adventskalender einer Restaurantkette, GLM den Winter-Newsletter eines
+Hotels. Das ist genau der Fall, den die Richtungs-Ausnahme ausnimmt. Werbung
+*für* ein Thema und eine Anfrage *an* den Empfänger zu diesem Thema liegen für
+jedes Modell nah beieinander. Die Fälle, für die die Regeln geschrieben
+werden, sind Einzelanfragen ohne Listenkopf; Massenversand an den Empfänger
+als Anbieter ist unwahrscheinlich. Im Log: `rule_on_list: true`, in `reason`
+der Zusatz `[operator rule on list mail: junk, not reject]`.
+
 **Kontrolle:** Report-Gruppe „Eigene Reject-Regel hat gegriffen" listet jeden
 Treffer. Solange eine Regel neu ist, gehört da hineingeschaut.
 

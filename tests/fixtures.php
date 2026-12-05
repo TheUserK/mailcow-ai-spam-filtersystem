@@ -2198,6 +2198,54 @@ function runFixtures() {
     $result = $scoreCase($input, $model);
     $checkScore($result['score'] === 0.0, 'brand conflict without shortener gets no invoice floor');
 
+    // Betreiber-Regel auf einer Listenmail: Junk, kein Reject. Am 04.12.
+    // haben gpt-oss und GLM die Hotel-Regel je an einem Newsletter verdreht
+    // (Gast-Werbung als Zimmeranfrage gelesen). Dieselbe Antwort auf eine
+    // Einzelmail ohne Listenkopf muss weiter abweisen - dafuer gibt es die
+    // Regel.
+    $hotelNews = [
+        'from' => 'news@hotel-beispiel.test', 'from_email' => 'news@hotel-beispiel.test',
+        'to' => 'info@karrerlabs.de', 'subject' => 'Winterzauber im Hotel Beispiel',
+        // Ueber 200 Zeichen eigener Text, sonst greift linkOnlyMail() vorher.
+        'body' => 'Liebe Gaeste, der erste Schnee ist da! Goennen Sie sich ein Wochenende '
+            . 'bei uns im Tal: Sauna, Fondue am Kamin und gefuehrte Schneeschuhtouren. '
+            . 'Bis Ende Januar gilt unser Winterzauber-Paket mit drei Naechten zum Preis '
+            . 'von zwei. Jetzt Zimmer buchen. Sie erhalten diese Mail als Newsletter-Abonnent - Abmelden.',
+        'auth' => ['spf' => 'pass', 'dkim' => 'pass', 'dmarc' => 'pass'],
+        'rspamd_score' => 0.5,
+        'urls' => ['https://hotel-beispiel.test/winter'], 'url_domains' => ['hotel-beispiel.test'],
+        'signals' => ['has_list_unsubscribe' => true],
+        'headers' => ['to_header' => 'info@karrerlabs.de',
+                      'list_unsubscribe' => '<https://hotel-beispiel.test/abmelden>'],
+    ];
+    $ruleVerdict = ['category' => 'spam', 'spam_probability' => 0.9, 'confidence' => 0.9,
+        'claimed_brand' => '', 'red_flags' => [], 'reasoning' => 'Synthetic: Zimmeranfrage, Regel trifft',
+        'reject_rule_match' => true, 'reject_rule_confidence' => 0.9];
+    $result = $scoreCase($hotelNews, $ruleVerdict);
+    $checkScore($result['rule_on_list'] === true && !$result['reject_eligible']
+        && !in_array('operator-reject-rule', $result['evidence'], true),
+        'operator rule on a list mail does not reject');
+    $checkScore($hotelNews['rspamd_score'] + $result['score'] >= JUNK_FLOOR,
+        'operator rule on a list mail still reaches junk');
+    $result = $scoreCase($hotelNews, array_replace($ruleVerdict,
+        ['category' => 'marketing', 'spam_probability' => 0.6, 'confidence' => 0.7]));
+    $checkScore($result['rule_on_list'] === true && !$result['reject_eligible']
+        && $hotelNews['rspamd_score'] + $result['score'] >= JUNK_FLOOR,
+        'operator rule on a list mail reaches junk even as marketing');
+    $hotelSingle = array_replace($hotelNews, [
+        'from' => 'anna.gast@mailanbieter.test', 'from_email' => 'anna.gast@mailanbieter.test',
+        'subject' => 'Zimmeranfrage 12.-14.01.',
+        'body' => 'Guten Tag, wir sind vom 12. bis 14. Januar zu zweit in der Gegend und suchen fuer zwei '
+            . 'Naechte ein Doppelzimmer mit Fruehstueck. Haben Sie in diesem Zeitraum noch etwas frei, '
+            . 'und was wuerde es kosten? Wir reisen mit dem Auto an und braeuchten einen Parkplatz. Danke, Anna',
+        'urls' => [], 'url_domains' => [], 'signals' => [],
+        'headers' => ['to_header' => 'info@karrerlabs.de'],
+    ]);
+    $result = $scoreCase($hotelSingle, $ruleVerdict);
+    $checkScore($result['rule_on_list'] === false
+        && in_array('operator-reject-rule', $result['evidence'], true),
+        'operator rule on a single request still counts as evidence');
+
     // Beziehung Empfaenger/Absender: Feedback aus dem Postfach und
     // eigene Historie. Haendler-Newsletter, sauber authentifiziert, mit
     // Abmeldelink - das Modell sagt trotzdem "spam" mit 0.9.

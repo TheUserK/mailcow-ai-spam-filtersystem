@@ -618,6 +618,7 @@ logStats($requestId, [
     // hat.
     'reject_rule' => $result['reject_rule'] ?? '',
     'reject_rule_confidence' => $result['reject_rule_confidence'] ?? null,
+    'rule_on_list' => !empty($result['rule_on_list']),
     'business_hint' => !empty($result['business_hint']),
     'whitelist' => $result['whitelist'] ?? null,
 ]);
@@ -3484,6 +3485,35 @@ function scoreAiAnalysis(array $mail, array $localContext, array $analysis, $req
     // Einsortieren bleibt ueber Kategorie und Junk-Floor moeglich.
     $ruleMatched = $rejectRule !== '' && $ruleSignal !== '' && $ruleConfidence >= 0.80
         && !linkOnlyMail($mail);
+
+    // Newsletter-Sperre: Eine Regel, die eine Listenmail trifft, sortiert
+    // in den Junk, weist aber nicht ab.
+    //
+    // Am 04.12. lief zwei Tage lang ein zweites Modell (GLM 5.3 Flash)
+    // neben gpt-oss-120b mit. Beide haben die Hotel-Regel je einmal
+    // verdreht, beide an einem Newsletter: gpt-oss wies den
+    // Adventskalender-Newsletter einer Restaurantkette ab ("treats us as a
+    // hospitality venue"), GLM den Winter-Newsletter eines Hotels ("behandelt
+    // den Empfaenger als Gast -> Betreiber-Regel trifft zu"). Beide Mails
+    // sprachen den Empfaenger als GAST an - das ist der Fall, den die
+    // Richtungs-Ausnahme ausdruecklich ausnimmt. Der Fehler liegt also nicht
+    // an einem Modell, sondern an der Frage: Werbung FUER ein Thema und
+    // eine Anfrage AN den Empfaenger zu diesem Thema liegen fuer jedes
+    // Modell nah beieinander, sobald die Regel ein Thema nennt.
+    //
+    // Wofuer die Regeln geschrieben werden, sind einzelne Anfragen -
+    // die Zimmeranfragen vom 04.09. kamen aus gekaperten Postfaechern, ohne
+    // Listenkopf. Eine Mail mit List-Unsubscribe oder List-Id ist
+    // Massenversand; dass sie an den Empfaenger als Anbieter gerichtet ist,
+    // ist schon deshalb unwahrscheinlich. Sie landet weiter im Junk - die
+    // Regel sagt ja "unerwuenscht" -, aber ein Fehlgriff kostet keine Mail
+    // mehr. Andere starke Belege (Blockliste, Markenfaelschung, ...) weisen
+    // sie wie bisher ab; nur die Regel allein traegt hier nicht mehr.
+    $ruleOnList = $ruleMatched
+        && (!empty($mail['signals']['has_list_unsubscribe']) || !empty($mail['headers']['list_id']));
+    if ($ruleOnList) {
+        $ruleMatched = false;
+    }
     if ($ruleMatched) {
         $evidence[] = 'operator-reject-rule';
     }
@@ -3642,6 +3672,10 @@ function scoreAiAnalysis(array $mail, array $localContext, array $analysis, $req
         && $mail['rspamd_score'] + $policy['points'] >= AI_CONFIDENT_TOTAL
         && $noTrustSignals
         && !$hasOperatorHint
+        // Hat das Modell eine Regel auf einer Listenmail gemeldet, ist auch
+        // seine Spam-Sicherheit von dieser Lesart gefaerbt - dieselbe
+        // Begruendung wie beim Betreiber-Hinweis eine Zeile weiter oben.
+        && !$ruleOnList
         && !$authenticatedList
         && $transactionalGuard === ''
         // Was der Empfaenger zurueckgeholt hat, weist das Modell nicht
@@ -3749,6 +3783,14 @@ function scoreAiAnalysis(array $mail, array $localContext, array $analysis, $req
     if ($reputableAd) {
         $junkFloorApplies = false;
     }
+    // Regel auf einer Listenmail: Junk, auch in sonst geschuetzten
+    // Kategorien - die Regel sagt "unerwuenscht". Nicht fuer die Antwort
+    // auf eigene Post, und nicht gegen den Empfaenger, der diesen Absender
+    // selbst aus dem Junk geholt hat (gleich darunter).
+    if ($ruleOnList && !$realConversation && !$claimedThread) {
+        $junkFloorApplies = true;
+        $ceiling = max($ceiling, JUNK_FLOOR + 0.5);
+    }
     if ($relApplied === 'protect' || $relApplied === 'lift-floor') {
         $junkFloorApplies = false;
     }
@@ -3820,7 +3862,8 @@ function scoreAiAnalysis(array $mail, array $localContext, array $analysis, $req
         'score'           => $score,
         'action'          => 'add',   // KI rejected nie — addiert nur
         'reason'          => $category . ': ' . cleanTextValue($analysis['reasoning'] ?? '')
-            . ($suspiciousInvoice ? ' [local invoice/brand/shortener junk floor]' : ''),
+            . ($suspiciousInvoice ? ' [local invoice/brand/shortener junk floor]' : '')
+            . ($ruleOnList ? ' [operator rule on list mail: junk, not reject]' : ''),
         'category'        => $category,
         'red_flags'       => normalizeStringList($analysis['red_flags'] ?? []),
         'analysis_source' => 'ai',
@@ -3831,6 +3874,10 @@ function scoreAiAnalysis(array $mail, array $localContext, array $analysis, $req
         'reject_path'     => $rejectEligible
             ? ($ruleMatched ? 'operator-rule' : 'evidence')
             : ($confidentReject ? 'ai-confident' : ''),
+        // Regel hat eine Listenmail getroffen und nur einsortiert - siehe
+        // $ruleOnList. Im Log, damit sichtbar bleibt, was die Regel sonst
+        // abgewiesen haette.
+        'rule_on_list'    => $ruleOnList,
         'model_score'     => round($modelScore, 2),
         'claimed_brand'   => trim((string)($analysis['claimed_brand'] ?? '')),
         'verified_brand'  => $verifiedBrand,
@@ -7403,6 +7450,8 @@ function logStats($requestId, $data) {
         'reject_rule_confidence' => isset($data['reject_rule_confidence'])
             ? round(floatval($data['reject_rule_confidence']), 2)
             : null,
+        // Regel hat eine Listenmail getroffen: Junk statt Reject.
+        'rule_on_list' => !empty($data['rule_on_list']),
         // Lag fuer diesen Empfaenger ein Betreiber-Hinweis vor? Freitext
         // laesst sich nicht per Fixture absichern - sichtbar machen, was er
         // einsammelt, ist der Ersatz dafuer (Report-Gruppe).
