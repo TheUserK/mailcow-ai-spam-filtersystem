@@ -1440,7 +1440,12 @@ ai-filter-compare.sh --diff       # mail that would have landed elsewhere
 ai-filter-compare.sh --category   # different category, same or different landing
 ai-filter-compare.sh --errors     # timeouts, HTTP errors, parse errors
 ai-filter-compare.sh --days 7     # only the last week
+ai-filter-compare.sh --all        # every model pair, not just the current one
 ```
+
+Only the model pair of the newest entry is counted. After a switch
+(`--use`, `--second`) the log holds several pairs; the others are listed below
+the summary with their counts, and `--all` shows them mixed.
 
 The summary shows a 3x3 table (active model's landing vs. the second
 opinion's), the share of identical results and categories, how often the

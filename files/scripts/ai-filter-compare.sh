@@ -11,6 +11,7 @@ RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; DIM='\033[2m'; NC='\0
 MODE=summary
 COUNT=30
 DAYS=""
+ALL_PAIRS=0
 
 usage() {
     cat <<'USAGE'
@@ -24,6 +25,8 @@ Usage: ai-filter-compare.sh [OPTIONS]
   -e, --errors    failed second-opinion calls (timeouts, HTTP errors, ...)
   -n N            number of entries for -d / -c / -e (default 30)
   --days N        only the last N days
+  -a, --all       all model pairs - by default only the pair of the newest
+                  entry counts (older pairs are listed, not mixed in)
   -r, --raw       raw JSON lines of the second-opinion log
   --run           work off the queue once (cron does this every minute)
   -h, --help      this text
@@ -44,6 +47,7 @@ while [[ $# -gt 0 ]]; do
         -e|--errors) MODE=errors; shift ;;
         -n) COUNT="${2:-30}"; shift 2 ;;
         --days) DAYS="${2:-}"; shift 2 ;;
+        -a|--all) ALL_PAIRS=1; shift ;;
         -r|--raw) MODE=raw; shift ;;
         --run) MODE=run; shift ;;
         -h|--help) usage; exit 0 ;;
@@ -110,8 +114,42 @@ if [[ -n "$DAYS" ]]; then
     SINCE_FILTER="((.timestamp // \"\") | sub(\"\\\\+00:00$\"; \"Z\") | (try fromdateiso8601 catch 0)) >= $SINCE"
 fi
 
-entries() {
+# Welches Modellpaar? Nach einem Wechsel (--use / --second) stehen im
+# selben Log Zeilen verschiedener Paare. Gemischt gezaehlt ergibt das
+# Unsinn: Am 06.12. zeigte die Uebersicht nach dem Umstieg auf Flash +
+# GLM-5.3 die 92 Zeilen des Laufs gpt-oss gegen Flash - beschriftet mit den
+# neuen Namen, bepreist mit dem neuen Preis. Deshalb zaehlt nur das Paar
+# der neuesten Zeile; die anderen werden genannt (alle: --all).
+PAIR_FN='def pair: "\(.primary.model // "?") + \(.second.model // "?")";'
+
+all_entries() {
     log_sources | read_logs | jq -c "select($SINCE_FILTER)" 2>/dev/null
+}
+
+CURRENT_PAIR=""
+if [[ $ALL_PAIRS -eq 0 ]]; then
+    CURRENT_PAIR=$(log_sources | read_logs | tail -n 1 | jq -r "$PAIR_FN"' pair' 2>/dev/null)
+fi
+
+entries() {
+    if [[ -n "$CURRENT_PAIR" ]]; then
+        all_entries | jq -c --arg p "$CURRENT_PAIR" "$PAIR_FN"' select(pair == $p)'
+    else
+        all_entries
+    fi
+}
+
+# Hinweis auf ausgeblendete Paare (stderr-frei, eine Zeile je Paar).
+other_pairs_note() {
+    [[ -n "$CURRENT_PAIR" ]] || return 0
+    local others
+    others=$(all_entries | jq -r --arg p "$CURRENT_PAIR" "$PAIR_FN"' select(pair != $p) | pair' \
+        | sort | uniq -c | sort -rn)
+    [[ -n "$others" ]] || return 0
+    echo -e "${DIM}Ausgeblendet (andere Modellpaare, ansehen mit --all):${NC}"
+    echo "$others" | while read -r n pair; do
+        echo -e "${DIM}  $(printf '%5s' "$n")  ${pair/ + / gegen }${NC}"
+    done
 }
 
 if [[ -z "$(log_sources)" ]]; then
@@ -159,12 +197,14 @@ raw)
     ;;
 
 diff)
+    other_pairs_note
     pairs_header
     entries | jq -c 'select(.second.status == "ok" and .primary.outcome != .second.outcome)' \
         | tail -n "$COUNT" | render_pairs
     ;;
 
 category)
+    other_pairs_note
     pairs_header
     entries | jq -c 'select(.second.status == "ok" and .primary.category != .second.category)' \
         | tail -n "$COUNT" | render_pairs
@@ -202,8 +242,10 @@ summary)
       . as $all
       | ($all | map(select(.second.status == "ok"))) as $ok
       | ($ok | length) as $n
-      | ($all[-1].second.model // "?") as $smodel
-      | ($all[-1].primary.model // "?") as $pmodel
+      | ($all | map(.second.model // "?") | unique) as $smodels
+      | ($all | map(.primary.model // "?") | unique) as $pmodels
+      | (if ($smodels | length) == 1 then $smodels[0] else "gemischt: \($smodels | join(", "))" end) as $smodel
+      | (if ($pmodels | length) == 1 then $pmodels[0] else "gemischt: \($pmodels | join(", "))" end) as $pmodel
       | [ "Zeitraum:      \($all[0].timestamp[0:16] | sub("T"; " ")) bis \($all[-1].timestamp[0:16] | sub("T"; " ")) (UTC)",
           "Erstes Modell: \($pmodel)  (danach wird zugestellt)",
           "Zweitmeinung:  \($smodel)",
@@ -244,7 +286,7 @@ summary)
               + "\(.[1] | map(.prompt // empty) | avg | tostring | ("        " + .)[-8:]) "
               + "\(.[1] | map(.completion // empty) | avg | tostring | ("        " + .)[-8:]) "
               + "\(.[1] | map(.reasoning // empty) | avg | tostring | ("        " + .)[-8:])" ),
-          ( price($smodel) as $pr
+          ( (if ($smodels | length) == 1 then price($smodel) else null end) as $pr
             | if $pr == null then empty else
                 ($ok | map(((.second.usage.prompt // 0) * $pr[0] + (.second.usage.completion // 0) * $pr[1]) / 1000000)) as $c
                 | "  Zweitmeinung kostet nach Listenpreis etwa \(if ($c | length) == 0 then "-" else ($c | add / length * 100000 | round / 100000 | tostring) end) EUR je Mail"
@@ -263,6 +305,7 @@ summary)
         ] | .[]'
 
     echo
+    other_pairs_note
     QUEUED=$(ls "$SPOOL"/*.json 2>/dev/null | wc -l)
     echo -e "${DIM}Warteschlange: $QUEUED Mails$([[ -f $BUDGET_FILE ]] && echo ", Budget diesen Monat: $(jq -r '"\(.calls) Aufrufe, ~\(.estimated_cost_eur // 0) EUR"' "$BUDGET_FILE" 2>/dev/null)")${NC}"
     [[ -f "$SECOND_CONF" ]] || echo -e "${DIM}Zweitmeinung ist aus - das sind die bisherigen Ergebnisse.${NC}"

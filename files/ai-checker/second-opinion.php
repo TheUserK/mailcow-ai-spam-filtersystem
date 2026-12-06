@@ -165,12 +165,17 @@ function secondOpinionBudgetTake(array $conf) {
     if (!is_array($state) || ($state['month'] ?? '') !== $month) {
         $state = ['month' => $month, 'calls' => 0];
     }
-    $max = (int)floor($conf['budget'] / $conf['cost']);
-    if ((int)$state['calls'] >= $max) {
+    // Aufsummiert, nicht Aufrufe mal aktueller Preis: Nach einem Modell-
+    // wechsel (06.12.: Flash -> GLM-5.3, 0.0018 -> 0.010) wurden sonst alle
+    // bisherigen Aufrufe des Monats mit dem neuen Preis nachberechnet.
+    $spent = isset($state['estimated_cost_eur'])
+        ? floatval($state['estimated_cost_eur'])
+        : (int)$state['calls'] * $conf['cost'];
+    if ($spent + $conf['cost'] > $conf['budget'] + 1e-9) {
         return false;
     }
     $state['calls'] = (int)$state['calls'] + 1;
-    $state['estimated_cost_eur'] = round($state['calls'] * $conf['cost'], 4);
+    $state['estimated_cost_eur'] = round($spent + $conf['cost'], 4);
     @file_put_contents(SECOND_OPINION_BUDGET_FILE, json_encode($state), LOCK_EX);
     return true;
 }
