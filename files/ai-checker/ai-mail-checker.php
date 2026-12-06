@@ -589,6 +589,7 @@ logStats($requestId, [
     'impersonation_kind' => $result['impersonation_kind'] ?? '',
     'sender_global_rank' => $result['sender_global_rank'] ?? null,
     'rank_reject_guard' => !empty($result['rank_reject_guard']),
+    'list_concur_guard' => !empty($result['list_concur_guard']),
     'transactional_guard' => $result['transactional_guard'] ?? '',
     'delegated_sender' => $result['delegated_sender'] ?? '',
     'sender_rank_context' => $result['sender_rank_context'] ?? '',
@@ -3524,6 +3525,7 @@ function scoreAiAnalysis(array $mail, array $localContext, array $analysis, $req
     $strong = strongEvidence($evidence);
     $verifiedBrand = $localContext['verified_brand'] ?? '';
     $rankRejectGuard = establishedDomainRejectGuard($localContext, $strong);
+    $listConcurGuard = listConcurRejectGuard($mail, $localContext, $strong);
     $transactionalGuard = transactionalGuardKind(
         $mail,
         $localContext,
@@ -3650,7 +3652,8 @@ function scoreAiAnalysis(array $mail, array $localContext, array $analysis, $req
         && ($ruleMatched || $confidence >= 0.80)
         && !empty($strong)
         && $ruleTrustGate
-        && !$rankRejectGuard;
+        && !$rankRejectGuard
+        && !$listConcurGuard;
 
     // Zweiter Pfad: kein Strukturbeleg, aber ein sehr sicheres Modellurteil.
     //
@@ -3686,7 +3689,8 @@ function scoreAiAnalysis(array $mail, array $localContext, array $analysis, $req
         // Sonst wuerde dieselbe vom lokalen Marken-Flag gelenkte
         // Modellentscheidung durch die Hintertuer des zweiten Pfads doch
         // wieder rejecten, sobald Rspamd genug Punkte beisteuert.
-        && !$rankRejectGuard;
+        && !$rankRejectGuard
+        && !$listConcurGuard;
 
     $mayReject = $rejectEligible || $confidentReject;
 
@@ -3863,7 +3867,8 @@ function scoreAiAnalysis(array $mail, array $localContext, array $analysis, $req
         'action'          => 'add',   // KI rejected nie — addiert nur
         'reason'          => $category . ': ' . cleanTextValue($analysis['reasoning'] ?? '')
             . ($suspiciousInvoice ? ' [local invoice/brand/shortener junk floor]' : '')
-            . ($ruleOnList ? ' [operator rule on list mail: junk, not reject]' : ''),
+            . ($ruleOnList ? ' [operator rule on list mail: junk, not reject]' : '')
+            . ($listConcurGuard ? ' [established list sender, rspamd only: junk, not reject]' : ''),
         'category'        => $category,
         'red_flags'       => normalizeStringList($analysis['red_flags'] ?? []),
         'analysis_source' => 'ai',
@@ -3884,6 +3889,7 @@ function scoreAiAnalysis(array $mail, array $localContext, array $analysis, $req
         'impersonation_kind' => $localContext['impersonation_kind'] ?? '',
         'sender_global_rank' => $localContext['sender_global_rank'] ?? null,
         'rank_reject_guard' => $rankRejectGuard,
+        'list_concur_guard' => $listConcurGuard,
         'transactional_guard' => $transactionalGuard,
         'delegated_sender' => $localContext['delegated_sender'] ?? '',
         'sender_rank_context' => $rankContext,
@@ -5197,6 +5203,39 @@ function establishedDomainRejectGuard(array $localContext, array $strongEvidence
 
     return count($strongEvidence) === 1
         && in_array('brand-impersonation', $strongEvidence, true);
+}
+
+// Rspamd als einziger Beleg gegen einen etablierten Listenversender.
+//
+// "rspamd-concurs" gilt als zweite, vom Modell unabhaengige Quelle. Bei
+// Werbung, die ein Nutzer schon einmal von Hand in den Junk verschoben hat,
+// ist sie das nicht: Mailcow lernt Rspamd bei diesem Verschieben als Spam
+// an, und derselbe Klick steht dem Modell als "server-junked-sender" bzw.
+// "recipient-junked-sender" im Prompt. Am 06.12. wies das den echten
+// trip.com-Newsletter ab (newsletter.trip.com, auth strong, List-Unsubscribe):
+// Rspamd 12.01, Modell "spam" zu 0.90, einziger Beleg rspamd-concurs. Ein
+// Klick, zweimal gezaehlt - und er sagt "will ich nicht", nicht "Betrug".
+// Ein zweites Modell (70 %) blieb unter der Schwelle und sortierte ein.
+//
+// Gesperrt wird nur der Reject, wenn rspamd-concurs der EINZIGE starke Beleg
+// ist und der Absender ein sauber authentifizierter, etablierter
+// Listenversender (Rang der Hauptdomain, siehe establishedAdvertiser()).
+// Einsortiert wird weiter - Rspamd allein liegt dort ja schon ueber der
+// Junk-Grenze. Der Fall, fuer den rspamd-concurs gebaut wurde (Vorschuss-
+// betrug aus einem gekaperten Hochschulkonto, ohne Listenkopf), bleibt
+// unberuehrt, ebenso jede Faelschung: ohne starke Auth der From-Domain
+// greift die Sperre nicht.
+function listConcurRejectGuard(array $mail, array $localContext, array $strongEvidence) {
+    if ($strongEvidence !== ['rspamd-concurs']) {
+        return false;
+    }
+    if (($localContext['auth_strength'] ?? '') !== 'strong') {
+        return false;
+    }
+    if (empty($mail['signals']['has_list_unsubscribe']) && empty($mail['headers']['list_id'])) {
+        return false;
+    }
+    return establishedAdvertiser($mail);
 }
 
 // Etablierte, sauber authentifizierte Absenderdomain: exakt gelistet (keine
@@ -7425,6 +7464,8 @@ function logStats($requestId, $data) {
             ? intval($data['sender_global_rank'])
             : null,
         'rank_reject_guard' => !empty($data['rank_reject_guard']),
+        // Etablierter Listenversender, nur Rspamd als Beleg: Junk statt Reject.
+        'list_concur_guard' => !empty($data['list_concur_guard']),
         // "billing" / "account-security" / "order" oder leer. Ein Treffer erklaert,
         // warum ein positives Modellurteil die Junk-Schwelle nicht anheben
         // durfte; Rspamds eigener Score bleibt daneben sichtbar.

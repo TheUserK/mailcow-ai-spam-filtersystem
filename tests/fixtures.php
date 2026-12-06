@@ -2246,6 +2246,47 @@ function runFixtures() {
         && in_array('operator-reject-rule', $result['evidence'], true),
         'operator rule on a single request still counts as evidence');
 
+    // Rspamd als einziger Beleg gegen einen etablierten Listenversender:
+    // Junk, kein Reject (06.12., trip.com-Newsletter nach Junk-Klick eines
+    // Nutzers - Rspamd 12, Modell spam 0.90, einziger Beleg rspamd-concurs).
+    // Ohne Rang der Hauptdomain bleibt der Reject offen.
+    $bigList = [
+        'from' => 'news@newsletter.tchibo.de', 'from_email' => 'news@newsletter.tchibo.de',
+        'to' => 'kundin@example.com', 'subject' => 'Nikolausangebote',
+        'body' => 'Liebe Kundin, zum Nikolaus haben wir etwas fuer Sie vorbereitet: Kaffee, '
+            . 'Weihnachtsdeko und warme Decken zu kleinen Preisen. Nur bis Sonntag in allen Filialen '
+            . 'und online. Sie erhalten diese Mail, weil Sie unseren Newsletter abonniert haben. Abmelden.',
+        'auth' => ['spf' => 'pass', 'dkim' => 'pass', 'dmarc' => 'pass'],
+        'rspamd_score' => 12.01,
+        'urls' => ['https://newsletter.tchibo.de/nikolaus'], 'url_domains' => ['newsletter.tchibo.de'],
+        'signals' => ['has_list_unsubscribe' => true],
+        'headers' => ['to_header' => 'kundin@example.com',
+                      'list_unsubscribe' => '<https://newsletter.tchibo.de/abmelden>'],
+    ];
+    $concurVerdict = ['category' => 'spam', 'spam_probability' => 0.9, 'confidence' => 0.9,
+        'claimed_brand' => '', 'red_flags' => [], 'reasoning' => 'Synthetic',
+        'reject_rule_match' => false, 'reject_rule_confidence' => 0.0];
+    $result = $scoreCase($bigList, $concurVerdict);
+    $checkScore($result['evidence'] === ['rspamd-concurs'],
+        'test premise: rspamd-concurs is the only evidence');
+    $checkScore($result['list_concur_guard'] === true && !$result['reject_eligible']
+        && $result['reject_path'] === ''
+        && $bigList['rspamd_score'] + $result['score'] >= JUNK_FLOOR
+        && $bigList['rspamd_score'] + $result['score'] < REJECT_THRESHOLD,
+        'established list sender with rspamd as only evidence goes to junk, not reject');
+    $unknownList = array_replace($bigList, [
+        'from' => 'news@nie-gesehene-domain-xyz.de', 'from_email' => 'news@nie-gesehene-domain-xyz.de',
+        'urls' => ['https://nie-gesehene-domain-xyz.de/x'], 'url_domains' => ['nie-gesehene-domain-xyz.de'],
+        'headers' => ['to_header' => 'kundin@example.com',
+                      'list_unsubscribe' => '<https://nie-gesehene-domain-xyz.de/abmelden>'],
+    ]);
+    $result = $scoreCase($unknownList, $concurVerdict);
+    $checkScore($result['list_concur_guard'] === false && $result['reject_eligible'],
+        'unranked list sender with rspamd-concurs can still be rejected');
+    $forged = array_replace($bigList, ['auth' => ['spf' => 'fail', 'dkim' => 'fail', 'dmarc' => 'fail']]);
+    $checkScore($scoreCase($forged, $concurVerdict)['list_concur_guard'] === false,
+        'forged established sender gets no list guard');
+
     // Beziehung Empfaenger/Absender: Feedback aus dem Postfach und
     // eigene Historie. Haendler-Newsletter, sauber authentifiziert, mit
     // Abmeldelink - das Modell sagt trotzdem "spam" mit 0.9.
